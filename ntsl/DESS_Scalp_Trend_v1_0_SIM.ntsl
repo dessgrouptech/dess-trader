@@ -1,0 +1,306 @@
+// =====================================================================================
+// DESS_Scalp_Trend_v1_0_SIM                                     versao 1.0 - SIMULACAO
+// DESS Trader - Scalp a favor da tendencia (pullback na EMA rapida) - WIN, 1 contrato
+// -------------------------------------------------------------------------------------
+// STATUS: CANDIDATA NAO VALIDADA. Nao compilada no Profit e sem backtest com dados reais.
+//         Uso EXCLUSIVO em simulacao. Nao ativar em conta real.
+//
+// Espelho exato em Python: backtest/dess_bt/strategy.py (sinal) e engine.py (execucao).
+// Qualquer alteracao aqui DEVE ser replicada la (e vice-versa) para manter a paridade.
+//
+// GRAFICO: WIN (serie continua ou vencimento atual), candles de 2 minutos (hipotese
+//          inicial; o timeframe sera confirmado na validacao com dados reais).
+// AUTOMACAO: executar no FECHAMENTO do candle (nao "a cada tick"), 1 contrato,
+//            OCO com stop = StopPontos e alvo = AlvoPontos (ver guia de instalacao).
+//
+// PRINCIPIOS
+//  - Sem martingale, sem grade, sem aumento de posicao. No maximo 1 posicao por vez.
+//  - Sem virada de mao: so entra zerado.
+//  - Posicao real (Position/IsBought/IsSold) e a fonte da verdade; nunca se presume
+//    execucao de ordem. Ordens de entrada valem por 1 candle e expiram.
+//  - Nenhuma consulta posicional [n]: todo historico e guardado em variaveis proprias,
+//    atualizadas incondicionalmente a cada barra (sem look-ahead, sem repaint).
+//  - Indicadores calculados manualmente (recursivos) para nao depender de assinaturas
+//    de funcoes nativas e para garantir paridade com o backtest em Python.
+//
+// ESTRUTURA:  [1] constantes  [2] indicadores  [3] regime  [4] sinal
+//             [5] sincronizacao de posicao  [6] gestao de risco  [7] execucao  [8] estado
+// =====================================================================================
+
+input
+  StopPontos(150);          // DEVE ser igual ao stop da OCO configurada no Profit
+  AlvoPontos(100);          // DEVE ser igual ao alvo da OCO configurada no Profit
+  SaidaPelaOCO(1);          // 1 = stop/alvo pela OCO do Profit (simulador/automacao)
+                            // 0 = stop/alvo enviados pela estrategia (somente backtest)
+  HoraInicio(915);          // HHMM - primeiro fechamento de candle que pode gerar entrada
+  HoraFimEntradas(1630);    // HHMM - ultimo fechamento de candle que pode gerar entrada
+  HoraZerar(1645);          // HHMM - zera qualquer posicao a partir deste horario
+  MaxOpsDia(6);             // operacoes (entradas executadas) por dia
+  MaxPerdasSeguidas(2);     // perdas seguidas no dia que encerram o dia
+  PerdaMaxDiaPontos(300);   // perda estimada no dia (pontos/contrato) que encerra o dia
+
+var
+  // ---- constantes internas (fixas; alterar somente com nova validacao) ----
+  cTick, cAtrMinFrac, cAtrMaxFrac, cErMin, cChoqueMult : Float;
+  cEmaR, cEmaL, cAtrN, cErN, cChoqueBarras, cPausa, cLimTicks, cAquec, cMargemEmerg : Integer;
+  // ---- indicadores ----
+  nBar : Integer;
+  emaR, emaL, atrV, atrAnt, trV, vwapV, somaPV, somaV, pesoV : Float;
+  erD, erA, erV, dV, incl, h1, h2, h3, fechAnt, aR, aL, aE : Float;
+  diaAnt : Integer;
+  choqueRest : Integer;
+  // ---- regime / sinal ----
+  regime, sinal : Integer;
+  gatilho, limite : Float;
+  // ---- posicao / risco ----
+  posAnt, dirPos, ordemDir : Integer;
+  precoEnt, stopNivel, alvoNivel, ptsEst, ordemGat : Float;
+  opsDia, perdasSeg, pausaRest, travaDia, inverteu : Integer;
+  pnlDiaPts : Float;
+  novoDia : Boolean;
+
+begin
+  // ===================================================================== [1] CONSTANTES
+  cTick         := 5;      // WIN: variacao minima de 5 pontos
+  cEmaR         := 9;
+  cEmaL         := 21;
+  cAtrN         := 14;
+  cErN          := 10;
+  cErMin        := 0.30;   // eficiencia direcional minima para considerar tendencia
+  cAtrMinFrac   := 0.40;   // ATR < 0.40 x alvo  => volatilidade insuficiente (nao opera)
+  cAtrMaxFrac   := 0.80;   // ATR > 0.80 x stop  => volatilidade anormal (nao opera)
+  cChoqueMult   := 3.0;    // candle com amplitude > 3 x ATR anterior => choque
+  cChoqueBarras := 5;      // candles sem entrada apos choque
+  cPausa        := 3;      // candles sem entrada apos uma perda
+  cLimTicks     := 2;      // stop-limit de entrada: limite = gatilho +/- 2 ticks
+  cAquec        := 30;     // candles minimos de historico antes de operar
+  cMargemEmerg  := 4;      // ticks alem do stop que caracterizam posicao sem cobertura
+
+  // ===================================================================== [2] INDICADORES
+  // Executado em TODA barra, fora de qualquer condicional relevante ao historico.
+  nBar   := nBar + 1;
+  novoDia := (Date <> diaAnt);
+  atrAnt := atrV;
+  aR := 2 / (cEmaR + 1);
+  aL := 2 / (cEmaL + 1);
+  aE := 2 / (cErN + 1);
+
+  if nBar = 1 then
+  begin
+    emaR := Close;
+    emaL := Close;
+    atrV := High - Low;
+    erD  := 0;
+    erA  := 0;
+  end
+  else
+  begin
+    emaR := emaR + aR * (Close - emaR);
+    emaL := emaL + aL * (Close - emaL);
+    // True Range com o fechamento anterior guardado em variavel (sem Close[1])
+    trV  := Max(High, fechAnt) - Min(Low, fechAnt);
+    atrV := atrV + (trV - atrV) / cAtrN;              // ATR de Wilder
+    // Eficiencia direcional exponencial (variante recursiva do Efficiency Ratio)
+    dV   := Close - fechAnt;
+    erD  := erD + aE * (dV - erD);
+    erA  := erA + aE * (Abs(dV) - erA);
+  end;
+
+  if erA > 0 then erV := Abs(erD) / erA
+  else erV := 0;
+
+  // VWAP diaria ponderada pela quantidade de contratos, reiniciada a cada pregao
+  if novoDia then
+  begin
+    somaPV := 0;
+    somaV  := 0;
+  end;
+  pesoV := Quantity;
+  if pesoV <= 0 then pesoV := 1;
+  somaPV := somaPV + ((High + Low + Close) / 3) * pesoV;
+  somaV  := somaV + pesoV;
+  vwapV  := somaPV / somaV;
+
+  // Inclinacao da EMA lenta em 3 candles (registrador de deslocamento proprio)
+  if nBar >= 4 then incl := emaL - h3
+  else incl := 0;
+  h3 := h2;
+  h2 := h1;
+  h1 := emaL;
+
+  // Choque de volatilidade: amplitude anormal frente ao ATR ANTERIOR
+  if choqueRest > 0 then choqueRest := choqueRest - 1;
+  if (nBar > cAquec) and (atrAnt > 0) and ((High - Low) > cChoqueMult * atrAnt) then
+    choqueRest := cChoqueBarras;
+
+  // ===================================================================== [3] REGIME
+  //  9 = aquecendo | 2 = volatilidade anormal | 3 = volatilidade insuficiente
+  //  1 = tendencia de alta | -1 = tendencia de baixa | 0 = lateral
+  regime := 0;
+  if nBar < cAquec then regime := 9
+  else if (choqueRest > 0) or (atrV > cAtrMaxFrac * StopPontos) then regime := 2
+  else if atrV < cAtrMinFrac * AlvoPontos then regime := 3
+  else if (Close > vwapV) and (emaR > emaL) and (incl > 0) and (erV >= cErMin) then regime := 1
+  else if (Close < vwapV) and (emaR < emaL) and (incl < 0) and (erV >= cErMin) then regime := -1;
+
+  // ===================================================================== [4] SINAL
+  // Pullback a favor da tendencia, confirmado por rompimento do candle de sinal.
+  sinal := 0;
+  if (regime = 1) and (Low <= emaR) and (Close > emaR) and (Close > Open) then
+  begin
+    sinal   := 1;
+    gatilho := High + cTick;
+    limite  := gatilho + cLimTicks * cTick;
+  end
+  else if (regime = -1) and (High >= emaR) and (Close < emaR) and (Close < Open) then
+  begin
+    sinal   := -1;
+    gatilho := Low - cTick;
+    limite  := gatilho - cLimTicks * cTick;
+  end;
+
+  // ===================================================================== [5] SINCRONIZACAO
+  // A posicao informada pela plataforma e a unica fonte da verdade.
+  if novoDia then
+  begin
+    opsDia    := 0;
+    perdasSeg := 0;
+    pnlDiaPts := 0;
+    pausaRest := 0;
+    travaDia  := 0;
+  end;
+  if pausaRest > 0 then pausaRest := pausaRest - 1;
+
+  // (a) entrada confirmada: zerado -> posicionado
+  if (posAnt = 0) and (Position <> 0) then
+  begin
+    opsDia := opsDia + 1;
+    if IsBought then
+    begin
+      dirPos   := 1;
+      precoEnt := BuyPrice;
+    end
+    else
+    begin
+      dirPos   := -1;
+      precoEnt := SellPrice;
+    end;
+    stopNivel := precoEnt - dirPos * StopPontos;
+    alvoNivel := precoEnt + dirPos * AlvoPontos;
+    if LastBarOnChart then                                                   // LOG
+      ConsoleLog("DESS ENTRADA dir=" + IntToStr(dirPos) + " preco=" + FloatToStr(precoEnt)
+                 + " stop=" + FloatToStr(stopNivel) + " alvo=" + FloatToStr(alvoNivel));
+  end;
+
+  // (b) virada de mao inesperada (nunca deveria ocorrer): zera e trava o dia
+  inverteu := 0;
+  if ((posAnt > 0) and (Position < 0)) or ((posAnt < 0) and (Position > 0)) then
+  begin
+    inverteu := 1;
+    travaDia := 1;
+    if LastBarOnChart then ConsoleLog("DESS ALERTA posicao invertida - zerando e travando o dia"); // LOG
+  end;
+
+  // (c) saida confirmada: posicionado -> zerado. O NTSL nao informa o preco de saida;
+  //     o resultado e ESTIMADO de forma conservadora pelo candle em que a posicao zerou:
+  //     se o stop foi tocado, conta perda (mesmo que o alvo tambem tenha sido tocado).
+  if (posAnt <> 0) and (Position = 0) then
+  begin
+    if ((dirPos = 1) and (Low <= stopNivel)) or ((dirPos = -1) and (High >= stopNivel)) then
+      ptsEst := -StopPontos
+    else if ((dirPos = 1) and (High >= alvoNivel)) or ((dirPos = -1) and (Low <= alvoNivel)) then
+      ptsEst := AlvoPontos
+    else
+      ptsEst := (Close - precoEnt) * dirPos;
+    pnlDiaPts := pnlDiaPts + ptsEst;
+    if ptsEst < 0 then
+    begin
+      perdasSeg := perdasSeg + 1;
+      pausaRest := cPausa;
+    end
+    else
+      perdasSeg := 0;
+    dirPos := 0;
+    if LastBarOnChart then                                                   // LOG
+      ConsoleLog("DESS SAIDA pts_est=" + FloatToStr(ptsEst) + " dia_pts=" + FloatToStr(pnlDiaPts)
+                 + " perdas_seg=" + IntToStr(perdasSeg));
+  end;
+
+  // (d) entrada e saida DENTRO do mesmo candle (a OCO pode executar ambas): Position
+  //     e 0 antes e depois, entao (a)/(c) nao percebem. Estimativa conservadora usada
+  //     SOMENTE para a gestao de risco (nunca para enviar ordens): se o gatilho foi
+  //     atingido, conta uma operacao; se o nivel de stop tambem foi tocado, conta perda.
+  if (posAnt = 0) and (Position = 0) and (ordemDir <> 0) then
+  begin
+    if ((ordemDir = 1) and (High >= ordemGat)) or ((ordemDir = -1) and (Low <= ordemGat)) then
+    begin
+      opsDia := opsDia + 1;
+      if ((ordemDir = 1) and (Low <= ordemGat - StopPontos))
+         or ((ordemDir = -1) and (High >= ordemGat + StopPontos)) then
+      begin
+        pnlDiaPts := pnlDiaPts - StopPontos;
+        perdasSeg := perdasSeg + 1;
+        pausaRest := cPausa;
+      end;
+      if LastBarOnChart then ConsoleLog("DESS AVISO possivel entrada+saida no mesmo candle - contabilizada"); // LOG
+    end;
+  end;
+  ordemDir := 0;   // a ordem de entrada vale um candle; e redefinida em (7.4) se reenviada
+
+  // ===================================================================== [6] RISCO
+  if (opsDia >= MaxOpsDia) or (perdasSeg >= MaxPerdasSeguidas) or (pnlDiaPts <= -PerdaMaxDiaPontos) then
+    travaDia := 1;
+
+  // ===================================================================== [7] EXECUCAO
+  if Position <> 0 then
+  begin
+    // (7.1) zeragem por horario ou por posicao invertida. Uma trava de risco comum NAO
+    //       zera a posicao em curso: ela segue protegida pela OCO ate stop/alvo/horario.
+    if (Time >= HoraZerar) or (inverteu = 1) then
+      ClosePosition
+    // (7.2) protecao de emergencia: preco alem do stop sem que a posicao tenha sido
+    //       encerrada => OCO/stop ausente ou rejeitado. Zera a mercado e trava o dia.
+    else if ((dirPos = 1) and (Close <= stopNivel - cMargemEmerg * cTick))
+         or ((dirPos = -1) and (Close >= stopNivel + cMargemEmerg * cTick)) then
+    begin
+      ClosePosition;
+      travaDia := 1;
+      if LastBarOnChart then ConsoleLog("DESS ALERTA posicao sem cobertura - zerado a mercado"); // LOG
+    end
+    // (7.3) saidas pela estrategia (somente quando a OCO NAO esta em uso: backtest)
+    else if SaidaPelaOCO = 0 then
+    begin
+      if IsBought then
+      begin
+        SellToCoverStop(stopNivel, stopNivel - 10 * cTick);
+        SellToCoverLimit(alvoNivel);
+      end
+      else if IsSold then
+      begin
+        BuyToCoverStop(stopNivel, stopNivel + 10 * cTick);
+        BuyToCoverLimit(alvoNivel);
+      end;
+    end;
+  end
+  else
+  begin
+    // (7.4) entrada: somente zerado, dentro da janela, sem travas e sem pausa
+    if (sinal <> 0) and (travaDia = 0) and (pausaRest = 0)
+       and (Time >= HoraInicio) and (Time <= HoraFimEntradas) and (Time < HoraZerar) then
+    begin
+      if sinal = 1 then BuyStop(gatilho, limite)
+      else SellShortStop(gatilho, limite);
+      ordemDir := sinal;
+      ordemGat := gatilho;
+      if LastBarOnChart then                                                 // LOG
+        ConsoleLog("DESS ORDEM dir=" + IntToStr(sinal) + " gatilho=" + FloatToStr(gatilho)
+                   + " limite=" + FloatToStr(limite) + " regime=" + IntToStr(regime));
+    end;
+  end;
+
+  // ===================================================================== [8] ESTADO
+  // Atualizado ao final de TODA barra: substitui as consultas posicionais.
+  fechAnt := Close;
+  diaAnt  := Date;
+  posAnt  := Position;
+end;
